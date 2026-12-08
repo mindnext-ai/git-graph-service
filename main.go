@@ -109,6 +109,7 @@ type node struct {
 	x, y                  float64
 	color                 string
 	layer                 int
+	col                   int // 排版列：分支提交按「距合并点几步」右对齐到合并点前，缺省等于 layer
 	laneOff               float64 // 泳道偏移（单位：条泳道；0=主干，负=上方，正=下方）
 	rowMainY              float64 // 本行主干的 y（换行模式下每行不同）
 }
@@ -329,6 +330,7 @@ func buildLayout(commits []ghCommit) *layout {
 
 	for sha, c := range bySha {
 		n := &node{sha: sha, color: colMain, layer: layerOf(sha, 0), sub: sha[:7]}
+		n.col = n.layer
 		if seg, ok := segOf[sha]; ok {
 			n.color = seg.color
 			n.laneOff = float64(seg.side) * float64(seg.lane+1)
@@ -383,23 +385,48 @@ func buildLayout(commits []ghCommit) *layout {
 			L.edges = append(L.edges, e)
 		}
 	}
+	// 分支提交右对齐：按距合并点的步数排到合并点前，而不是按被拉长的 layer 排。
+	// 长寿分支在 layer 空间会被撑出大跨度（斜穿全图的长弧），右对齐后分支贴着合并点，
+	// 只留一条回分叉点的浅弧，画面整齐得多（GitKraken 式泳道）。
+	for _, seg := range segs {
+		ml := layerOf(seg.merge, 0)
+		for i, sha := range seg.commits {
+			if n, ok := L.bySha[sha]; ok {
+				n.col = ml - 1 - i
+			}
+		}
+	}
 	// 分支标签先存逻辑坐标（列 + 泳道），finalize 时统一换算成像素
 	for _, seg := range segs {
 		if seg.branch == "" {
 			continue
 		}
 		lo := layerOf(seg.fork, 0)
+		if fn, ok := L.bySha[seg.fork]; ok && fn != nil {
+			lo = fn.col
+		}
 		if seg.fork == "" && len(seg.commits) > 0 {
-			lo = layerOf(seg.commits[len(seg.commits)-1], 0)
+			if tn, ok := L.bySha[seg.commits[len(seg.commits)-1]]; ok && tn != nil {
+				lo = tn.col
+			}
 		}
 		hi := layerOf(seg.merge, 0)
+		if mn, ok := L.bySha[seg.merge]; ok && mn != nil {
+			hi = mn.col
+		}
 		L.labels = append(L.labels, branchLabel{
 			layerF:  (float64(lo) + float64(hi)) / 2,
 			laneOff: float64(seg.side) * float64(seg.lane+1),
 			side:    seg.side, color: seg.color, text: seg.branch,
 		})
 	}
-	finalizeLayout(L, maxLayer, upCount, downCount)
+	maxCol := 0
+	for _, n := range L.nodes {
+		if n.col > maxCol {
+			maxCol = n.col
+		}
+	}
+	finalizeLayout(L, maxCol, upCount, downCount)
 	return L
 }
 
@@ -409,15 +436,15 @@ func buildLayout(commits []ghCommit) *layout {
 const wrapThreshold = 48
 const wrapCols = 40
 
-func finalizeLayout(L *layout, maxLayer, upCount, downCount int) {
-	cols := maxLayer + 1
+func finalizeLayout(L *layout, maxCol, upCount, downCount int) {
+	cols := maxCol + 1
 	if cols <= wrapThreshold {
 		mainY := 108.0 + float64(upCount)*laneGap + 48
 		L.mainY = mainY
-		L.w = colStart + float64(maxLayer)*colStep + 95
+		L.w = colStart + float64(maxCol)*colStep + 95
 		L.h = mainY + float64(downCount)*laneGap + 118
 		for _, n := range L.nodes {
-			n.x = colStart + float64(n.layer)*colStep
+			n.x = colStart + float64(n.col)*colStep
 			n.y = mainY + n.laneOff*laneGap
 			n.rowMainY = mainY
 		}
@@ -472,7 +499,7 @@ func finalizeLayout(L *layout, maxLayer, upCount, downCount int) {
 		return colStart + k*step, r
 	}
 	for _, n := range L.nodes {
-		x, r := pos(float64(n.layer))
+		x, r := pos(float64(n.col))
 		n.x = x
 		n.rowMainY = rowMainY(r)
 		n.y = n.rowMainY + fold(n.laneOff)*gap
@@ -607,7 +634,8 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	owner, repo := parts[1], strings.TrimSuffix(parts[2], ".svg")
 	key := owner + "/" + repo
 	cacheMu.Lock()
-	if ent, ok := cache[key]; ok && time.Since(ent.at) < 5*time.Minute {
+	ent, hasStale := cache[key]
+	if hasStale && time.Since(ent.at) < 10*time.Minute {
 		cacheMu.Unlock()
 		serveSVG(w, ent.svg)
 		return
@@ -615,6 +643,11 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	cacheMu.Unlock()
 	commits, err := fetchCommits(owner, repo)
 	if err != nil {
+		// 拉取失败（如 GitHub 未认证限流）时优先回退到过期缓存，保证 README 不出现坏图
+		if hasStale {
+			serveSVG(w, ent.svg)
+			return
+		}
 		http.Error(w, "fetch failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -627,7 +660,8 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 
 func serveSVG(w http.ResponseWriter, svg string) {
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	// GitHub 的图片代理 Camo 按源站 Cache-Control 缓存：5 分钟上限保证合并新 PR 后图能及时刷新
+	// GitHub 的图片代理 Camo 按源站 Cache-Control 缓存：5 分钟上限让合并新 PR 后图能及时刷新；
+	// 服务端另有 10 分钟缓存 + 拉取失败回退旧图，整体刷新时延约 15 分钟内
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	io.WriteString(w, svg)
 }
