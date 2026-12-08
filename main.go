@@ -637,6 +637,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	ent, hasStale := cache[key]
 	if hasStale && time.Since(ent.at) < 10*time.Minute {
 		cacheMu.Unlock()
+		recordRepo(owner, repo)
 		serveSVG(w, ent.svg)
 		return
 	}
@@ -645,6 +646,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// 拉取失败（如 GitHub 未认证限流）时优先回退到过期缓存，保证 README 不出现坏图
 		if hasStale {
+			recordRepo(owner, repo)
 			serveSVG(w, ent.svg)
 			return
 		}
@@ -655,6 +657,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	cacheMu.Lock()
 	cache[key] = cacheEnt{svg: svg, at: time.Now()}
 	cacheMu.Unlock()
+	recordRepo(owner, repo)
 	serveSVG(w, svg)
 }
 
@@ -666,7 +669,159 @@ func serveSVG(w http.ResponseWriter, svg string) {
 	io.WriteString(w, svg)
 }
 
+// ---------- 已接入仓库登记 ----------
+// 每成功生成一次全景图就登记一条，持久化到 JSON 文件；首页据此展示「已接入的仓库」。
+
+type repoStat struct {
+	Owner     string    `json:"owner"`
+	Repo      string    `json:"repo"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	Count     int       `json:"count"`
+}
+
+var (
+	registryMu   sync.Mutex
+	registry     = map[string]*repoStat{}
+	registryPath = func() string {
+		if v := os.Getenv("GRAPH_REGISTRY"); v != "" {
+			return v
+		}
+		return "/www/wwwroot/git-graph/repos.json"
+	}()
+)
+
+func loadRegistry() {
+	data, err := os.ReadFile(registryPath)
+	if err == nil {
+		var list []*repoStat
+		if json.Unmarshal(data, &list) == nil {
+			registryMu.Lock()
+			for _, s := range list {
+				registry[s.Owner+"/"+s.Repo] = s
+			}
+			registryMu.Unlock()
+			return
+		}
+	}
+	// 首次启动：把已确认接入（README 已嵌图并验证）的仓库作为种子写入
+	seeds := [][2]string{
+		{"mindnext-ai", "spatial-recon"},
+		{"mindnext-ai", "git-graph-service"},
+		{"mindnext-ai", "FISH"},
+		{"mindnext-ai", "forza-horizon-vision-autopilot"},
+		{"mindnext-ai", "mindnext-official-website"},
+		{"mindnext-ai", "recall-mcp"},
+		{"mindnext-ai", "civic-service-agent"},
+	}
+	now := time.Now()
+	registryMu.Lock()
+	for _, sd := range seeds {
+		registry[sd[0]+"/"+sd[1]] = &repoStat{Owner: sd[0], Repo: sd[1], FirstSeen: now, LastSeen: now, Count: 1}
+	}
+	saveRegistryLocked()
+	registryMu.Unlock()
+}
+
+func saveRegistryLocked() {
+	list := make([]*repoStat, 0, len(registry))
+	for _, s := range registry {
+		list = append(list, s)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
+	data, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := registryPath + ".tmp"
+	if os.WriteFile(tmp, data, 0o644) == nil {
+		os.Rename(tmp, registryPath)
+	}
+}
+
+func recordRepo(owner, repo string) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	key := owner + "/" + repo
+	now := time.Now()
+	if s, ok := registry[key]; ok {
+		s.LastSeen = now
+		s.Count++
+	} else {
+		registry[key] = &repoStat{Owner: owner, Repo: repo, FirstSeen: now, LastSeen: now, Count: 1}
+	}
+	saveRegistryLocked()
+}
+
+func handleHome(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	registryMu.Lock()
+	list := make([]*repoStat, 0, len(registry))
+	for _, s := range registry {
+		list = append(list, s)
+	}
+	registryMu.Unlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
+
+	var b strings.Builder
+	b.WriteString(homeCSS)
+	fmt.Fprintf(&b, `<div class="count">已接入 %d 个仓库</div><main class="grid">`, len(list))
+	for _, s := range list {
+		full := html.EscapeString(s.Owner + "/" + s.Repo)
+		fmt.Fprintf(&b, `<a class="card" href="https://github.com/%s" target="_blank" rel="noopener">
+<div class="thumb"><img src="/graph/%s.svg" alt="%s 分支与合并全景" loading="lazy"></div>
+<div class="meta"><span class="name">%s</span><span class="sub">%s 接入 · 已生成 %d 次</span></div>
+</a>`, full, full, full, full, s.FirstSeen.Format("2006-01-02"), s.Count)
+	}
+	b.WriteString(`</main>
+<section class="join">
+<h2>把你的仓库加进来</h2>
+<p>把下面这一行粘进仓库的 README，替换成你的用户名和仓库名。图由 graph.mindnext.cn 实时生成，合并新 PR 后自动更新；第一次生成后，你的仓库会自动出现在这里。</p>
+<code>![分支与合并全景](https://graph.mindnext.cn/graph/用户名/仓库名.svg)</code>
+</section>
+<footer>git-graph-service · 开源在 <a href="https://github.com/mindnext-ai/git-graph-service">mindnext-ai/git-graph-service</a></footer>
+</body></html>`)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	io.WriteString(w, b.String())
+}
+
+const homeCSS = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分支与合并全景 · 已接入的仓库</title>
+<style>
+:root{--bg:#f7f8fa;--card:#ffffff;--text:#111827;--muted:#6b7280;--border:#e5e7eb;--accent:#2563eb}
+@media (prefers-color-scheme: dark){:root{--bg:#0b1220;--card:#111a2e;--text:#e5e7eb;--muted:#9ca3af;--border:#1f2b44;--accent:#5b9bff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif}
+header{max-width:1080px;margin:0 auto;padding:56px 24px 8px}
+h1{font-size:32px;margin:0 0 10px;letter-spacing:.5px}
+.lead{color:var(--muted);font-size:16px;line-height:1.7;margin:0;max-width:640px}
+.count{max-width:1080px;margin:28px auto 0;padding:0 24px;color:var(--muted);font-size:14px}
+.grid{max-width:1080px;margin:14px auto 0;padding:0 24px;display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{display:block;background:var(--card);border:1px solid var(--border);border-radius:16px;overflow:hidden;text-decoration:none;color:inherit;transition:transform .18s ease,box-shadow .18s ease}
+.card:hover{transform:translateY(-3px);box-shadow:0 12px 32px rgba(17,24,39,.12)}
+.thumb{height:176px;background:#fff;border-bottom:1px solid var(--border);overflow:hidden}
+.thumb img{width:100%;height:100%;object-fit:cover;object-position:top left;display:block}
+.meta{padding:14px 16px;display:flex;flex-direction:column;gap:4px}
+.name{font-weight:600;font-size:15px;word-break:break-all}
+.sub{color:var(--muted);font-size:13px}
+.join{max-width:1080px;margin:44px auto 0;padding:0 24px}
+.join h2{font-size:20px;margin:0 0 8px}
+.join p{color:var(--muted);line-height:1.7;margin:0 0 12px;max-width:680px}
+.join code{display:block;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px;font-size:13.5px;overflow-x:auto;white-space:nowrap}
+footer{max-width:1080px;margin:36px auto 0;padding:0 24px 44px;color:var(--muted);font-size:13px}
+footer a{color:var(--accent);text-decoration:none}
+</style></head><body>
+<header><h1>分支与合并全景</h1>
+<p class="lead">把 GitHub 仓库的分支与合并历史实时生成一张全景图，嵌进 README 自动更新。下面是已经接入的仓库，点任意一张卡片前往仓库主页。</p></header>
+`
+
 func main() {
+	loadRegistry()
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8090"
@@ -676,10 +831,7 @@ func main() {
 		addr = "127.0.0.1"
 	}
 	http.HandleFunc("/graph/", graphHandler)
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		io.WriteString(w, "git-graph-service\n用法: /graph/{owner}/{repo}.svg\n嵌进 README: ![分支全景](https://你的域名/graph/{owner}/{repo}.svg)\n")
-	})
+	http.HandleFunc("/", handleHome)
 	log.Printf("listening on %s:%s", addr, port)
 	log.Fatal(http.ListenAndServe(addr+":"+port, nil))
 }
