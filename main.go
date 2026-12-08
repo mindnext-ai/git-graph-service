@@ -188,6 +188,9 @@ func buildLayout(commits []ghCommit) *layout {
 			return 0
 		}
 		c := bySha[sha]
+		if c == nil {
+			return -1
+		}
 		max := -1
 		for _, p := range c.Parents {
 			if _, ok := bySha[p.Sha]; ok {
@@ -272,6 +275,10 @@ func buildLayout(commits []ghCommit) *layout {
 	laneSpans := map[int]map[int][]span{} // side -> lane -> spans
 	for _, seg := range segs {
 		lo, hi := layerOf(seg.fork, 0), layerOf(seg.merge, 0)
+		if seg.fork == "" && len(seg.commits) > 0 {
+			// 独立根合入（无分叉点）：以该段最旧提交的列作为左界
+			lo = layerOf(seg.commits[len(seg.commits)-1], 0)
+		}
 		if laneSpans[seg.side] == nil {
 			laneSpans[seg.side] = map[int][]span{}
 		}
@@ -380,7 +387,18 @@ func buildLayout(commits []ghCommit) *layout {
 			continue
 		}
 		y := mainY + float64(seg.side)*laneGap*float64(seg.lane+1)
-		midX := (L.bySha[seg.fork].x + L.bySha[seg.merge].x) / 2
+		anchor := L.bySha[seg.merge]
+		if anchor == nil {
+			continue
+		}
+		midX := anchor.x
+		if forkNode, ok := L.bySha[seg.fork]; ok && forkNode != nil {
+			midX = (forkNode.x + anchor.x) / 2
+		} else if len(seg.commits) > 0 {
+			if headNode := L.bySha[seg.commits[0]]; headNode != nil {
+				midX = (headNode.x + anchor.x) / 2
+			}
+		}
 		ly := y - 46
 		if seg.side > 0 {
 			ly = y + 58

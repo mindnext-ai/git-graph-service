@@ -5,6 +5,10 @@ README 里嵌一行图片地址，每次有人打开仓库主页，图都会按�
 
 一个项目从头到尾是怎么长出来的——main 主干、每条分支从哪里分叉、在上面走了哪些提交、又通过哪个 PR 合并回来——一图看全，像一张思维导图。
 
+## 本仓库的分支与合并全景
+
+![分支与合并全景](https://graph.mindnext.cn/graph/mindnext-ai/git-graph-service.svg)
+
 ## 在线示例
 
 下图是本服务为 [spatial-recon](https://github.com/mindnext-ai/spatial-recon) 仓库实时生成的全景图（由作者自托管的实例渲染）：
