@@ -78,7 +78,7 @@ func fetchCommits(owner, repo string) ([]ghCommit, error) {
 		return nil, err
 	}
 	var all []ghCommit
-	for page := 1; page <= 3; page++ {
+	for page := 1; page <= 15; page++ {
 		var batch []ghCommit
 		url := fmt.Sprintf("https://api.github.com/repos/%s/%s/commits?sha=%s&per_page=100&page=%d",
 			owner, repo, meta.DefaultBranch, page)
@@ -109,6 +109,8 @@ type node struct {
 	x, y                  float64
 	color                 string
 	layer                 int
+	laneOff               float64 // 泳道偏移（单位：条泳道；0=主干，负=上方，正=下方）
+	rowMainY              float64 // 本行主干的 y（换行模式下每行不同）
 }
 
 type edge struct {
@@ -118,20 +120,27 @@ type edge struct {
 }
 
 type branchLabel struct {
-	x, y  float64
-	color string
-	text  string
+	x, y    float64
+	color   string
+	text    string
+	layerF  float64 // 逻辑横坐标（列，可为小数）：finalize 时换算成像素
+	laneOff float64
+	side    int
 }
 
 type layout struct {
-	nodes  []*node
-	bySha  map[string]*node
-	edges  []edge
-	labels []branchLabel
-	w, h   float64
-	mainY  float64
-	merges int
-	segs   int
+	nodes     []*node
+	bySha     map[string]*node
+	edges     []edge
+	labels    []branchLabel
+	w, h      float64
+	mainY     float64
+	merges    int
+	segs      int
+	wrapped   bool // 思维导图换行模式（大仓库）
+	rows      int
+	rowH      float64
+	rowMainY0 float64
 }
 
 var prMergeRe = regexp.MustCompile(`^Merge pull request #(\d+) from \S+/(\S+)`)
@@ -184,7 +193,7 @@ func buildLayout(commits []ghCommit) *layout {
 		if v, ok := layerMemo[sha]; ok {
 			return v
 		}
-		if depth > 400 {
+		if depth > 2500 {
 			return 0
 		}
 		c := bySha[sha]
@@ -310,28 +319,20 @@ func buildLayout(commits []ghCommit) *layout {
 	}
 	// 若同侧多条分支在列上重叠，靠叠放解决；重叠判定略（短命分支场景可接受）
 
-	mainY := 108.0 + float64(upCount)*laneGap + 48
 	maxLayer := 0
 	for sha := range bySha {
 		if l := layerOf(sha, 0); l > maxLayer {
 			maxLayer = l
 		}
 	}
-	L := &layout{bySha: map[string]*node{}, mainY: mainY, merges: len(segs), segs: len(segs)}
-	L.w = colStart + float64(maxLayer)*colStep + 95
-	L.h = mainY + float64(downCount)*laneGap + 118
+	L := &layout{bySha: map[string]*node{}, merges: len(segs), segs: len(segs)}
 
-	posOf := func(sha string) (float64, float64, string) {
-		x := colStart + float64(layerOf(sha, 0))*colStep
-		if seg, ok := segOf[sha]; ok {
-			y := mainY + float64(seg.side)*laneGap*float64(seg.lane+1)
-			return x, y, seg.color
-		}
-		return x, mainY, colMain
-	}
 	for sha, c := range bySha {
-		x, y, color := posOf(sha)
-		n := &node{sha: sha, x: x, y: y, color: color, layer: layerOf(sha, 0), sub: sha[:7]}
+		n := &node{sha: sha, color: colMain, layer: layerOf(sha, 0), sub: sha[:7]}
+		if seg, ok := segOf[sha]; ok {
+			n.color = seg.color
+			n.laneOff = float64(seg.side) * float64(seg.lane+1)
+		}
 		msg := firstLine(c.Commit.Message)
 		switch {
 		case sha == head:
@@ -382,30 +383,111 @@ func buildLayout(commits []ghCommit) *layout {
 			L.edges = append(L.edges, e)
 		}
 	}
+	// 分支标签先存逻辑坐标（列 + 泳道），finalize 时统一换算成像素
 	for _, seg := range segs {
 		if seg.branch == "" {
 			continue
 		}
-		y := mainY + float64(seg.side)*laneGap*float64(seg.lane+1)
-		anchor := L.bySha[seg.merge]
-		if anchor == nil {
-			continue
+		lo := layerOf(seg.fork, 0)
+		if seg.fork == "" && len(seg.commits) > 0 {
+			lo = layerOf(seg.commits[len(seg.commits)-1], 0)
 		}
-		midX := anchor.x
-		if forkNode, ok := L.bySha[seg.fork]; ok && forkNode != nil {
-			midX = (forkNode.x + anchor.x) / 2
-		} else if len(seg.commits) > 0 {
-			if headNode := L.bySha[seg.commits[0]]; headNode != nil {
-				midX = (headNode.x + anchor.x) / 2
+		hi := layerOf(seg.merge, 0)
+		L.labels = append(L.labels, branchLabel{
+			layerF:  (float64(lo) + float64(hi)) / 2,
+			laneOff: float64(seg.side) * float64(seg.lane+1),
+			side:    seg.side, color: seg.color, text: seg.branch,
+		})
+	}
+	finalizeLayout(L, maxLayer, upCount, downCount)
+	return L
+}
+
+// finalizeLayout 把逻辑坐标（列 layer + 泳道 laneOff）落成像素坐标。
+// 小仓库单行横排；列数超过阈值的大仓库切换思维导图模式：主干蛇形换行，
+// 每行容纳 wrapCols 列，分支就近挂在所在行主干的上下方。
+const wrapThreshold = 48
+const wrapCols = 40
+
+func finalizeLayout(L *layout, maxLayer, upCount, downCount int) {
+	cols := maxLayer + 1
+	if cols <= wrapThreshold {
+		mainY := 108.0 + float64(upCount)*laneGap + 48
+		L.mainY = mainY
+		L.w = colStart + float64(maxLayer)*colStep + 95
+		L.h = mainY + float64(downCount)*laneGap + 118
+		for _, n := range L.nodes {
+			n.x = colStart + float64(n.layer)*colStep
+			n.y = mainY + n.laneOff*laneGap
+			n.rowMainY = mainY
+		}
+		for i := range L.labels {
+			lb := &L.labels[i]
+			lb.x = colStart + lb.layerF*colStep
+			y := mainY + lb.laneOff*laneGap
+			if lb.side > 0 {
+				lb.y = y + 58
+			} else {
+				lb.y = y - 46
 			}
 		}
-		ly := y - 46
-		if seg.side > 0 {
-			ly = y + 58
-		}
-		L.labels = append(L.labels, branchLabel{x: midX, y: ly, color: seg.color, text: seg.branch})
+		return
 	}
-	return L
+	L.wrapped = true
+	const step = 150.0
+	const gap = 110.0
+	upL := upCount
+	if upL > 3 {
+		upL = 3
+	}
+	downL := downCount
+	if downL > 3 {
+		downL = 3
+	}
+	L.rows = (cols + wrapCols - 1) / wrapCols
+	L.rowH = float64(upL+downL)*gap + 215
+	L.w = colStart + float64(wrapCols)*step + 55
+	L.h = 108 + float64(L.rows)*L.rowH + 30
+	fold := func(off float64) float64 {
+		if off == 0 {
+			return 0
+		}
+		f := math.Mod(math.Abs(off)-1, 3) + 1
+		if off < 0 {
+			return -f
+		}
+		return f
+	}
+	rowMainY := func(r int) float64 {
+		return 108 + float64(r)*L.rowH + float64(upL)*gap + 62
+	}
+	L.rowMainY0 = rowMainY(0)
+	L.mainY = L.rowMainY0
+	pos := func(layerF float64) (float64, int) {
+		r := int(layerF) / wrapCols
+		k := layerF - float64(r*wrapCols)
+		if r%2 == 1 {
+			k = float64(wrapCols-1) - k
+		}
+		return colStart + k*step, r
+	}
+	for _, n := range L.nodes {
+		x, r := pos(float64(n.layer))
+		n.x = x
+		n.rowMainY = rowMainY(r)
+		n.y = n.rowMainY + fold(n.laneOff)*gap
+	}
+	for i := range L.labels {
+		lb := &L.labels[i]
+		x, r := pos(lb.layerF)
+		lb.x = x
+		y := rowMainY(r) + fold(lb.laneOff)*gap
+		if lb.side > 0 {
+			lb.y = y + 52
+		} else {
+			lb.y = y - 40
+		}
+	}
 }
 
 // ---------- SVG 渲染 ----------
@@ -435,18 +517,29 @@ func renderSVG(L *layout, owner, repo string) string {
 	W, H := L.w, L.h
 	fmt.Fprintf(&sb, `<svg xmlns="http://www.w3.org/2000/svg" width="%.0f" height="%.0f" viewBox="0 0 %.0f %.0f" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">`, W, H, W, H)
 	fmt.Fprintf(&sb, `<rect width="%.0f" height="%.0f" rx="18" fill="#FBFAF6"/>`, W, H)
-	for gx := 30.0; gx < W-10; gx += 26 {
-		for gy := 100.0; gy < H-16; gy += 26 {
-			fmt.Fprintf(&sb, `<circle cx="%.0f" cy="%.0f" r="1.1" fill="#E4E0D4"/>`, gx, gy)
+	if !L.wrapped {
+		for gx := 30.0; gx < W-10; gx += 26 {
+			for gy := 100.0; gy < H-16; gy += 26 {
+				fmt.Fprintf(&sb, `<circle cx="%.0f" cy="%.0f" r="1.1" fill="#E4E0D4"/>`, gx, gy)
+			}
 		}
 	}
 	fmt.Fprintf(&sb, `<text x="36" y="46" font-size="25" font-weight="700" fill="#1F2937">%s · 分支与合并全景</text>`, html.EscapeString(repo))
 	fmt.Fprintf(&sb, `<text x="36" y="74" font-size="13.5" fill="#6B7280">%s/%s — %d 条分支、%d 次 PR 合并，数据实时来自 GitHub</text>`,
 		html.EscapeString(owner), html.EscapeString(repo), L.segs, L.merges)
 	fmt.Fprintf(&sb, `<text x="%.0f" y="46" font-size="12" fill="#9CA3AF" text-anchor="end">%s</text>`, W-36, time.Now().Format("2006-01-02"))
-	// main 标签
-	fmt.Fprintf(&sb, `<rect x="36" y="%.0f" width="58" height="22" rx="11" fill="%s" opacity="0.12"/>`, L.mainY-34, colMain)
-	fmt.Fprintf(&sb, `<text x="65" y="%.0f" font-size="12.5" font-weight="700" fill="%s" text-anchor="middle">main</text>`, L.mainY-19, colMain)
+	// main 标签：单行模式一个；换行模式每行一个
+	mainTag := func(my float64) {
+		fmt.Fprintf(&sb, `<rect x="36" y="%.0f" width="58" height="22" rx="11" fill="%s" opacity="0.12"/>`, my-34, colMain)
+		fmt.Fprintf(&sb, `<text x="65" y="%.0f" font-size="12.5" font-weight="700" fill="%s" text-anchor="middle">main</text>`, my-19, colMain)
+	}
+	if L.wrapped {
+		for r := 0; r < L.rows; r++ {
+			mainTag(L.rowMainY0 + float64(r)*L.rowH)
+		}
+	} else {
+		mainTag(L.mainY)
+	}
 	for _, e := range L.edges {
 		dash := ""
 		if e.dashed {
@@ -466,7 +559,7 @@ func renderSVG(L *layout, owner, repo string) string {
 		}
 		ch := 40.0
 		var cy float64
-		if n.y > L.mainY {
+		if n.y > n.rowMainY {
 			cy = n.y - 20 - ch
 		} else {
 			cy = n.y + 20
