@@ -1,0 +1,4 @@
+ggs
+ggs-linux
+*.svg
+!examples/*.svg

@@ -1,0 +1,223 @@
+[
+ {
+  "sha": "1e5194e1a056e4996770df86a333221555915702",
+  "parents": [
+   {
+    "sha": "305077c000000000000000000000000000000000"
+   },
+   {
+    "sha": "88ed91f000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "Merge pull request #10 from mindnext-ai/feat/viewer-subject-focus\n\nfeat: 查看器主体聚焦显示优化",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "88ed91f000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "16c234dbb7fdb3238a9884b7d5dcef41af26487b"
+   },
+   {
+    "sha": "305077c000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "Merge branch 'main' into feat/viewer-subject-focus",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "305077c000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "681f8829e5c18a9b00aa186053ace64794bbbcbb"
+   },
+   {
+    "sha": "651e901000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "Merge pull request #12 from mindnext-ai/fix/ci-pr-checks",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "651e901000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "681f8829e5c18a9b00aa186053ace64794bbbcbb"
+   }
+  ],
+  "commit": {
+   "message": "fix: 让 PR 检查真正可用（替换照搬的 npm 流水线为工程契约校验）",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "16c234dbb7fdb3238a9884b7d5dcef41af26487b",
+  "parents": [
+   {
+    "sha": "0816f45058bdfff86323d34fcef63974e68c26aa"
+   }
+  ],
+  "commit": {
+   "message": "fix: 按 Sourcery 审查意见修主体聚焦预处理",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "0816f45058bdfff86323d34fcef63974e68c26aa",
+  "parents": [
+   {
+    "sha": "681f8829e5c18a9b00aa186053ace64794bbbcbb"
+   }
+  ],
+  "commit": {
+   "message": "feat: 查看器主体聚焦显示优化（裁剪离群点/主体居中/相机自适应/深色底）",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "681f8829e5c18a9b00aa186053ace64794bbbcbb",
+  "parents": [
+   {
+    "sha": "bc1335ee79bd5a6c234a9e21a346ad19c6a0f472"
+   },
+   {
+    "sha": "2e2cba2000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "Merge pull request #8 from mindnext-ai/fix/viewer-load-and-gestures",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "2e2cba2000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "bc1335ee79bd5a6c234a9e21a346ad19c6a0f472"
+   }
+  ],
+  "commit": {
+   "message": "fix: 修复查看器闪退并补齐模型旋转/缩放手势",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "bc1335ee79bd5a6c234a9e21a346ad19c6a0f472",
+  "parents": [
+   {
+    "sha": "527d821000000000000000000000000000000000"
+   },
+   {
+    "sha": "d8ee1b9dfd8f9298fdf3e93ede816c2402ed0394"
+   }
+  ],
+  "commit": {
+   "message": "Merge pull request #7 from mindnext-ai/fix/lifecycle-and-thread-safety",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "527d821000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "b98dce759a9ba7c0e89bae7db184fb183c3180fe"
+   }
+  ],
+  "commit": {
+   "message": "Rename ci.yml to .github/workflows/ci.yml",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "d8ee1b9dfd8f9298fdf3e93ede816c2402ed0394",
+  "parents": [
+   {
+    "sha": "7b835fe000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "fix: 响应 PR #7 审查意见，完善线程同步与异步生命周期清理",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "7b835fe000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "aaf0499000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "Add CI configuration for smoke and DB tests",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "aaf0499000000000000000000000000000000000",
+  "parents": [
+   {
+    "sha": "b98dce759a9ba7c0e89bae7db184fb183c3180fe"
+   }
+  ],
+  "commit": {
+   "message": "fix: 修复采集/重建/查看全链路的生命周期与线程安全问题 (#6)",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "b98dce759a9ba7c0e89bae7db184fb183c3180fe",
+  "parents": [
+   {
+    "sha": "c7da126000000000000000000000000000000000"
+   }
+  ],
+  "commit": {
+   "message": "V1 初版：空间重建独立应用（采集/重建/查看全链）",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ },
+ {
+  "sha": "c7da126000000000000000000000000000000000",
+  "parents": [],
+  "commit": {
+   "message": "Initial commit",
+   "author": {
+    "date": "2026-12-08T00:00:00Z"
+   }
+  }
+ }
+]
