@@ -1,6 +1,7 @@
 // git-graph-service: 把 GitHub 仓库的分支与合并历史实时生成一张全景 SVG。
 // 用法: /graph/{owner}/{repo}.svg  —— 嵌进 README 后，每次有人打开仓库主页都会拉到最新图。
-// 环境变量: PORT(默认 8090)、ADDR(默认 127.0.0.1)、GITHUB_TOKEN(私有仓库必填，细粒度只读即可)、
+// 环境变量: PORT(默认 8090)、ADDR(默认 127.0.0.1)、GITHUB_TOKEN(提升配额或访问私有仓)、
+// ALLOW_PRIVATE_REPOS(默认 false，设为 true 允许通过服务令牌访问私有仓)、
 // GRAPH_FIXTURE(本地测试用提交 JSON)、GRAPH_REGISTRY(已接入仓库持久化 JSON 路径)、
 // ALLOWED_OWNERS(可选，逗号分隔的允许访问 owner 白名单)、GRAPH_PUBLIC_REGISTER(默认 true，是否自动登记公开仓库到首页)
 package main
@@ -34,8 +35,10 @@ import (
 const (
 	cacheTTL        = 10 * time.Minute
 	maxCacheEntries = 256
+	maxCacheBytes   = 32 * 1024 * 1024 // 32 MiB 缓存总预算，防大仓库耗尽内存
 	maxRegistrySize = 500
 	maxCommitPages  = 15
+	fetchTimeout    = 45 * time.Second
 )
 
 var (
@@ -45,6 +48,7 @@ var (
 	squashPRRe    = regexp.MustCompile(`\s\(#(\d+)\)$`)
 
 	errRepoNotFound  = errors.New("repository not found")
+	errPrivateRepo   = errors.New("private repository access denied")
 	errNotModified   = errors.New("not modified")
 	errInvalidRepoID = errors.New("invalid owner or repository name")
 )
@@ -72,6 +76,11 @@ func publicRegisterEnabled() bool {
 	return v != "false" && v != "0" && v != "no"
 }
 
+func allowPrivateRepos() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_REPOS")))
+	return v == "true" || v == "1" || v == "yes"
+}
+
 func validateRepoParam(s string) bool {
 	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
 		return false
@@ -96,12 +105,13 @@ type ghCommit struct {
 
 type ghRepo struct {
 	DefaultBranch string `json:"default_branch"`
+	Private       bool   `json:"private"`
 }
 
 var ghBaseURL = "https://api.github.com"
 
-func ghGet(reqURL, ifNoneMatch string, out interface{}) (etag string, err error) {
-	req, err := http.NewRequest("GET", reqURL, nil)
+func ghGet(ctx context.Context, reqURL, ifNoneMatch string, out interface{}) (etag string, err error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -145,11 +155,12 @@ func ghGet(reqURL, ifNoneMatch string, out interface{}) (etag string, err error)
 type fetchResult struct {
 	commits       []ghCommit
 	defaultBranch string
-	etag          string
+	metaETag      string
+	commitsETag   string
 	notModified   bool
 }
 
-func fetchCommitsConditional(owner, repo, cachedBranch, cachedETag string) (*fetchResult, error) {
+func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cachedMetaETag, cachedCommitsETag string) (*fetchResult, error) {
 	if fx := os.Getenv("GRAPH_FIXTURE"); fx != "" {
 		data, err := os.ReadFile(fx)
 		if err != nil {
@@ -165,17 +176,31 @@ func fetchCommitsConditional(owner, repo, cachedBranch, cachedETag string) (*fet
 	escOwner := url.PathEscape(owner)
 	escRepo := url.PathEscape(repo)
 
+	// 每次刷新用条件请求检查仓库元数据：可零配额感知默认分支改名或私有化变更
 	branch := cachedBranch
-	if branch == "" {
-		var meta ghRepo
-		metaURL := fmt.Sprintf("%s/repos/%s/%s", ghBaseURL, escOwner, escRepo)
-		if _, err := ghGet(metaURL, "", &meta); err != nil {
-			return nil, err
+	metaETag := cachedMetaETag
+	var meta ghRepo
+	metaURL := fmt.Sprintf("%s/repos/%s/%s", ghBaseURL, escOwner, escRepo)
+	newMetaETag, metaErr := ghGet(ctx, metaURL, cachedMetaETag, &meta)
+	switch {
+	case metaErr == nil:
+		if meta.Private && !allowPrivateRepos() {
+			return nil, errPrivateRepo
 		}
-		branch = meta.DefaultBranch
-		if branch == "" {
-			branch = "main"
+		metaETag = newMetaETag
+		newBranch := meta.DefaultBranch
+		if newBranch == "" {
+			newBranch = "main"
 		}
+		if newBranch != branch {
+			// 默认分支变化时清空 commits ETag，强制拉取新分支提交
+			cachedCommitsETag = ""
+			branch = newBranch
+		}
+	case errors.Is(metaErr, errNotModified) && branch != "":
+		// 元数据未变，沿用 cachedBranch 与 metaETag
+	default:
+		return nil, metaErr
 	}
 
 	var all []ghCommit
@@ -186,28 +211,19 @@ func fetchCommitsConditional(owner, repo, cachedBranch, cachedETag string) (*fet
 			ghBaseURL, escOwner, escRepo, url.QueryEscape(branch), page)
 		inm := ""
 		if page == 1 {
-			inm = cachedETag
+			inm = cachedCommitsETag
 		}
-		etag, err := ghGet(reqURL, inm, &batch)
+		etag, err := ghGet(ctx, reqURL, inm, &batch)
 		if err != nil {
 			if errors.Is(err, errNotModified) && page == 1 {
-				return &fetchResult{defaultBranch: branch, etag: cachedETag, notModified: true}, nil
+				return &fetchResult{
+					defaultBranch: branch,
+					metaETag:      metaETag,
+					commitsETag:   cachedCommitsETag,
+					notModified:   true,
+				}, nil
 			}
-			// 若缓存的默认分支已改名导致 404，刷新一次仓库元数据后重试
-			if errors.Is(err, errRepoNotFound) && page == 1 && cachedBranch != "" {
-				var meta ghRepo
-				metaURL := fmt.Sprintf("%s/repos/%s/%s", ghBaseURL, escOwner, escRepo)
-				if _, mErr := ghGet(metaURL, "", &meta); mErr == nil && meta.DefaultBranch != "" && meta.DefaultBranch != branch {
-					branch = meta.DefaultBranch
-					cachedETag = ""
-					reqURL = fmt.Sprintf("%s/repos/%s/%s/commits?sha=%s&per_page=100&page=1",
-						ghBaseURL, escOwner, escRepo, url.QueryEscape(branch))
-					etag, err = ghGet(reqURL, "", &batch)
-				}
-			}
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
 		if page == 1 {
 			page1ETag = etag
@@ -220,7 +236,8 @@ func fetchCommitsConditional(owner, repo, cachedBranch, cachedETag string) (*fet
 	return &fetchResult{
 		commits:       all,
 		defaultBranch: branch,
-		etag:          page1ETag,
+		metaETag:      metaETag,
+		commitsETag:   page1ETag,
 	}, nil
 }
 
@@ -316,11 +333,23 @@ type layout struct {
 	rowMainY0 float64
 }
 
+func sanitizeXMLText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return r
+		}
+		if r < 0x20 || r == 0x7F || (r >= 0xD800 && r <= 0xDFFF) || r == 0xFFFE || r == 0xFFFF {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func firstLine(msg string) string {
 	if i := strings.Index(msg, "\n"); i >= 0 {
-		return strings.TrimSpace(msg[:i])
+		msg = msg[:i]
 	}
-	return strings.TrimSpace(msg)
+	return sanitizeXMLText(strings.TrimSpace(msg))
 }
 
 func truncRunes(s string, n int) string {
@@ -535,20 +564,20 @@ func buildLayout(commits []ghCommit) *layout {
 	L := &layout{bySha: map[string]*node{}, merges: prMerges, segs: len(segs)}
 
 	for sha, c := range bySha {
+		msg := firstLine(c.Commit.Message)
 		n := &node{
 			sha:     sha,
 			color:   colMain,
 			layer:   layerOf(sha, 0),
 			sub:     shortSHA(sha),
-			fullMsg: firstLine(c.Commit.Message),
-			date:    c.Commit.Author.Date,
+			fullMsg: truncRunes(msg, 200),
+			date:    sanitizeXMLText(c.Commit.Author.Date),
 		}
 		n.col = n.layer
 		if seg, ok := segOf[sha]; ok {
 			n.color = seg.color
 			n.laneOff = float64(seg.side) * float64(seg.lane+1)
 		}
-		msg := n.fullMsg
 		switch {
 		case sha == head:
 			n.kind = "head"
@@ -645,7 +674,7 @@ func buildLayout(commits []ghCommit) *layout {
 		L.labels = append(L.labels, branchLabel{
 			layerF:  (float64(lo) + float64(hi)) / 2,
 			laneOff: float64(seg.side) * float64(seg.lane+1),
-			side:    seg.side, color: seg.color, text: seg.branch,
+			side:    seg.side, color: seg.color, text: truncRunes(seg.branch, 28),
 		})
 	}
 
@@ -683,7 +712,11 @@ func finalizeLayout(L *layout, maxCol, upCount, downCount int) {
 		}
 		for i := range L.labels {
 			lb := &L.labels[i]
-			lb.x = colStart + lb.layerF*colStep
+			wpx := textW(lb.text, 12.5) + 20
+			lb.x = math.Max(colStart+lb.layerF*colStep, wpx/2+12)
+			if right := lb.x + wpx/2 + 16; right > L.w {
+				L.w = right
+			}
 			y := mainY + lb.laneOff*laneGap
 			if lb.side > 0 {
 				lb.y = y + 58
@@ -721,7 +754,11 @@ func finalizeLayout(L *layout, maxCol, upCount, downCount int) {
 	for i := range L.labels {
 		lb := &L.labels[i]
 		x, r := pos(lb.layerF)
-		lb.x = x
+		wpx := textW(lb.text, 12.5) + 20
+		lb.x = math.Max(x, wpx/2+12)
+		if right := lb.x + wpx/2 + 16; right > L.w {
+			L.w = right
+		}
 		y := rowMainY(r) + lb.laneOff*wrapGap
 		if lb.side > 0 {
 			lb.y = y + 54
@@ -820,9 +857,9 @@ func renderSVG(L *layout, owner, repo, theme string) string {
 			}
 		}
 	}
-	fmt.Fprintf(&sb, `<text x="36" y="46" font-size="25" font-weight="700" fill="%s">%s · 分支与合并全景</text>`, p.title, html.EscapeString(repo))
+	fmt.Fprintf(&sb, `<text x="36" y="46" font-size="25" font-weight="700" fill="%s">%s · 分支与合并全景</text>`, p.title, html.EscapeString(sanitizeXMLText(repo)))
 	fmt.Fprintf(&sb, `<text x="36" y="74" font-size="13.5" fill="%s">%s/%s — %d 条分支、%d 次 PR 合并，数据实时来自 GitHub</text>`,
-		p.sub, html.EscapeString(owner), html.EscapeString(repo), L.segs, L.merges)
+		p.sub, html.EscapeString(sanitizeXMLText(owner)), html.EscapeString(sanitizeXMLText(repo)), L.segs, L.merges)
 	fmt.Fprintf(&sb, `<text x="%.0f" y="46" font-size="12" fill="%s" text-anchor="end">%s</text>`, W-36, p.date, time.Now().Format("2006-01-02"))
 
 	if len(L.nodes) == 0 {
@@ -854,7 +891,7 @@ func renderSVG(L *layout, owner, repo, theme string) string {
 	for _, lb := range L.labels {
 		wpx := textW(lb.text, 12.5) + 20
 		fmt.Fprintf(&sb, `<rect x="%.0f" y="%.0f" width="%.0f" height="22" rx="11" fill="%s" opacity="0.14"/>`, lb.x-wpx/2, lb.y-15, wpx, lb.color)
-		fmt.Fprintf(&sb, `<text x="%.0f" y="%.0f" font-size="12.5" font-weight="600" fill="%s" text-anchor="middle">%s</text>`, lb.x, lb.y, lb.color, html.EscapeString(lb.text))
+		fmt.Fprintf(&sb, `<text x="%.0f" y="%.0f" font-size="12.5" font-weight="600" fill="%s" text-anchor="middle">%s</text>`, lb.x, lb.y, lb.color, html.EscapeString(sanitizeXMLText(lb.text)))
 	}
 	for _, n := range L.nodes {
 		cw := math.Max(textW(n.title, 12.5), textW(n.sub, 10.5)) + 30
@@ -876,16 +913,16 @@ func renderSVG(L *layout, owner, repo, theme string) string {
 			tip += "\n" + shortSHA(n.sha)
 		}
 		sb.WriteString(`<g>`)
-		fmt.Fprintf(&sb, `<title>%s</title>`, html.EscapeString(tip))
+		fmt.Fprintf(&sb, `<title>%s</title>`, html.EscapeString(sanitizeXMLText(tip)))
 		fmt.Fprintf(&sb, `<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" rx="9" fill="%s" stroke="%s" stroke-width="1"/>`, cx, cy, cw, ch, p.cardFill, p.cardStroke)
 		fmt.Fprintf(&sb, `<rect x="%.0f" y="%.0f" width="3.5" height="%.0f" rx="1.75" fill="%s"/>`, cx, cy+6, ch-12, n.color)
-		fmt.Fprintf(&sb, `<text x="%.0f" y="%.0f" font-size="12.5" font-weight="600" fill="%s">%s</text>`, cx+13, cy+17, p.cardTitle, html.EscapeString(n.title))
-		fmt.Fprintf(&sb, `<text x="%.0f" y="%.0f" font-size="10.5" fill="%s">%s</text>`, cx+13, cy+33, p.cardSub, html.EscapeString(n.sub))
+		fmt.Fprintf(&sb, `<text x="%.0f" y="%.0f" font-size="12.5" font-weight="600" fill="%s">%s</text>`, cx+13, cy+17, p.cardTitle, html.EscapeString(sanitizeXMLText(n.title)))
+		fmt.Fprintf(&sb, `<text x="%.0f" y="%.0f" font-size="10.5" fill="%s">%s</text>`, cx+13, cy+33, p.cardSub, html.EscapeString(sanitizeXMLText(n.sub)))
 		sb.WriteString(`</g>`)
 	}
 	for _, n := range L.nodes {
 		sb.WriteString(`<g>`)
-		fmt.Fprintf(&sb, `<title>%s (%s)</title>`, html.EscapeString(n.fullMsg), html.EscapeString(shortSHA(n.sha)))
+		fmt.Fprintf(&sb, `<title>%s (%s)</title>`, html.EscapeString(sanitizeXMLText(n.fullMsg)), html.EscapeString(shortSHA(n.sha)))
 		switch n.kind {
 		case "merge":
 			fmt.Fprintf(&sb, `<circle cx="%.0f" cy="%.0f" r="12" fill="%s" stroke="%s" stroke-width="3.5"/><circle cx="%.0f" cy="%.0f" r="4" fill="%s"/>`, n.x, n.y, n.color, p.nodeCenter, n.x, n.y, p.nodeCenter)
@@ -907,18 +944,48 @@ func renderSVG(L *layout, owner, repo, theme string) string {
 type cacheEnt struct {
 	commits       []ghCommit
 	defaultBranch string
-	etag          string
+	metaETag      string
+	commitsETag   string
 	fetchedAt     time.Time
 	lastAccess    time.Time
 	svgs          map[string]string
+	sizeBytes     int
 	owner         string
 	repo          string
 }
 
 var (
-	cacheMu sync.Mutex
-	cache   = map[string]*cacheEnt{}
+	cacheMu         sync.Mutex
+	cache           = map[string]*cacheEnt{}
+	totalCacheBytes int
 )
+
+func estimateCommitsBytes(commits []ghCommit) int {
+	n := len(commits) * 160
+	for i := range commits {
+		n += len(commits[i].Commit.Message) + len(commits[i].Parents)*48
+	}
+	return n
+}
+
+func deleteCacheKeyLocked(key string) {
+	if old, ok := cache[key]; ok {
+		totalCacheBytes -= old.sizeBytes
+		if totalCacheBytes < 0 {
+			totalCacheBytes = 0
+		}
+		delete(cache, key)
+	}
+}
+
+func putCacheEntryLocked(key string, ent *cacheEnt) {
+	deleteCacheKeyLocked(key)
+	for len(cache) >= maxCacheEntries || (len(cache) > 0 && totalCacheBytes+ent.sizeBytes > maxCacheBytes) {
+		evictOldestCacheLocked()
+	}
+	cache[key] = ent
+	totalCacheBytes += ent.sizeBytes
+}
 
 func getOrRenderSVG(ent *cacheEnt, owner, repo, theme string) string {
 	if svg, ok := ent.svgs[theme]; ok {
@@ -929,11 +996,15 @@ func getOrRenderSVG(ent *cacheEnt, owner, repo, theme string) string {
 		ent.svgs = make(map[string]string, 2)
 	}
 	ent.svgs[theme] = svg
+	ent.sizeBytes += len(svg)
+	if cur, ok := cache[strings.ToLower(owner+"/"+repo)]; ok && cur == ent {
+		totalCacheBytes += len(svg)
+	}
 	return svg
 }
 
 func evictOldestCacheLocked() {
-	if len(cache) < maxCacheEntries {
+	if len(cache) == 0 {
 		return
 	}
 	var oldestKey string
@@ -945,7 +1016,7 @@ func evictOldestCacheLocked() {
 		}
 	}
 	if oldestKey != "" {
-		delete(cache, oldestKey)
+		deleteCacheKeyLocked(oldestKey)
 	}
 }
 
@@ -979,10 +1050,11 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 
 	cacheMu.Lock()
 	ent, hasStale := cache[key]
-	var staleBranch, staleETag string
+	var staleBranch, staleMetaETag, staleCommitsETag string
 	if hasStale {
 		staleBranch = ent.defaultBranch
-		staleETag = ent.etag
+		staleMetaETag = ent.metaETag
+		staleCommitsETag = ent.commitsETag
 		if time.Since(ent.fetchedAt) < cacheTTL {
 			ent.lastAccess = time.Now()
 			svg := getOrRenderSVG(ent, owner, repo, theme)
@@ -999,46 +1071,73 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 		cacheMu.Lock()
 		if cur, ok := cache[key]; ok && time.Since(cur.fetchedAt) < cacheTTL {
 			cur.lastAccess = time.Now()
-			svg := getOrRenderSVG(cur, owner, repo, theme)
 			cacheMu.Unlock()
-			return svg, nil
+			return cur, nil
 		}
 		cacheMu.Unlock()
 
-		res, fetchErr := fetchCommitsConditional(owner, repo, staleBranch, staleETag)
+		fetchCtx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+		defer cancel()
+
+		res, fetchErr := fetchCommitsConditional(fetchCtx, owner, repo, staleBranch, staleMetaETag, staleCommitsETag)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
 
 		now := time.Now()
-		cacheMu.Lock()
-		defer cacheMu.Unlock()
 		if res.notModified {
+			cacheMu.Lock()
 			if cur, ok := cache[key]; ok {
+				cur.defaultBranch = res.defaultBranch
+				cur.metaETag = res.metaETag
 				cur.fetchedAt = now
 				cur.lastAccess = now
-				return getOrRenderSVG(cur, owner, repo, theme), nil
+				cacheMu.Unlock()
+				return cur, nil
+			}
+			cacheMu.Unlock()
+			// 若在途期间旧缓存被淘汰导致 304 无数据可复用，去掉 ETag 重新完整拉取一次
+			res, fetchErr = fetchCommitsConditional(fetchCtx, owner, repo, "", "", "")
+			if fetchErr != nil {
+				return nil, fetchErr
 			}
 		}
-		evictOldestCacheLocked()
+
 		newEnt := &cacheEnt{
 			commits:       res.commits,
 			defaultBranch: res.defaultBranch,
-			etag:          res.etag,
+			metaETag:      res.metaETag,
+			commitsETag:   res.commitsETag,
 			fetchedAt:     now,
 			lastAccess:    now,
 			svgs:          make(map[string]string, 2),
+			sizeBytes:     estimateCommitsBytes(res.commits),
 			owner:         owner,
 			repo:          repo,
 		}
-		svg := getOrRenderSVG(newEnt, owner, repo, theme)
-		cache[key] = newEnt
-		return svg, nil
+		cacheMu.Lock()
+		putCacheEntryLocked(key, newEnt)
+		cacheMu.Unlock()
+		return newEnt, nil
 	})
 
 	if err != nil {
 		log.Printf("fetch failed for %s/%s: %v", owner, repo, err)
-		// 拉取失败（如 GitHub 限流或短暂网络故障）时优先回退到过期缓存，保证 README 不出现坏图
+		if errors.Is(err, errRepoNotFound) {
+			cacheMu.Lock()
+			deleteCacheKeyLocked(key)
+			cacheMu.Unlock()
+			http.Error(w, "repository not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, errPrivateRepo) {
+			cacheMu.Lock()
+			deleteCacheKeyLocked(key)
+			cacheMu.Unlock()
+			http.Error(w, "private repository access denied", http.StatusForbidden)
+			return
+		}
+		// 仅在瞬时故障（如 GitHub 限流或网络抖动）时回退到过期缓存，保证 README 不出现坏图
 		cacheMu.Lock()
 		if stale, ok := cache[key]; ok {
 			stale.lastAccess = time.Now()
@@ -1049,15 +1148,16 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cacheMu.Unlock()
-		if errors.Is(err, errRepoNotFound) {
-			http.Error(w, "repository not found", http.StatusNotFound)
-			return
-		}
 		http.Error(w, "failed to fetch repository data", http.StatusBadGateway)
 		return
 	}
 
-	svg := val.(string)
+	fetchedEnt := val.(*cacheEnt)
+	cacheMu.Lock()
+	fetchedEnt.lastAccess = time.Now()
+	svg := getOrRenderSVG(fetchedEnt, owner, repo, theme)
+	cacheMu.Unlock()
+
 	recordRepo(owner, repo)
 	serveSVG(w, r, svg)
 }
@@ -1104,10 +1204,12 @@ type repoStat struct {
 }
 
 var (
-	registryMu    sync.Mutex
-	registry      = map[string]*repoStat{}
-	registryDirty bool
-	registryPath  = resolveRegistryPath()
+	registryMu      sync.Mutex
+	registryFlushMu sync.Mutex
+	registry        = map[string]*repoStat{}
+	registryDirty   bool
+	registryGen     uint64
+	registryPath    = resolveRegistryPath()
 )
 
 func resolveRegistryPath() string {
@@ -1118,7 +1220,21 @@ func resolveRegistryPath() string {
 	if info, err := os.Stat(prodDir); err == nil && info.IsDir() {
 		return filepath.Join(prodDir, "repos.json")
 	}
-	return "repos.json"
+	if wd, err := os.Getwd(); err == nil && isDirWritable(wd) {
+		return filepath.Join(wd, "repos.json")
+	}
+	return filepath.Join(os.TempDir(), "git-graph-repos.json")
+}
+
+func isDirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".write-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 func loadRegistry() {
@@ -1128,8 +1244,22 @@ func loadRegistry() {
 		if json.Unmarshal(data, &list) == nil {
 			registryMu.Lock()
 			for _, s := range list {
-				if validateRepoParam(s.Owner) && validateRepoParam(s.Repo) {
-					registry[strings.ToLower(s.Owner+"/"+s.Repo)] = s
+				if s == nil || !validateRepoParam(s.Owner) || !validateRepoParam(s.Repo) {
+					continue
+				}
+				k := strings.ToLower(s.Owner + "/" + s.Repo)
+				if cur, exists := registry[k]; exists {
+					if !s.FirstSeen.IsZero() && (cur.FirstSeen.IsZero() || s.FirstSeen.Before(cur.FirstSeen)) {
+						cur.FirstSeen = s.FirstSeen
+					}
+					if s.LastSeen.After(cur.LastSeen) {
+						cur.LastSeen = s.LastSeen
+						cur.Owner = s.Owner
+						cur.Repo = s.Repo
+					}
+					cur.Count += s.Count
+				} else {
+					registry[k] = s
 				}
 			}
 			registryMu.Unlock()
@@ -1154,22 +1284,26 @@ func loadRegistry() {
 		}
 	}
 	registryDirty = true
+	registryGen++
 	registryMu.Unlock()
 	flushRegistry()
 }
 
 func flushRegistry() {
+	registryFlushMu.Lock()
+	defer registryFlushMu.Unlock()
+
 	registryMu.Lock()
 	if !registryDirty {
 		registryMu.Unlock()
 		return
 	}
+	snapGen := registryGen
 	list := make([]*repoStat, 0, len(registry))
 	for _, s := range registry {
 		cp := *s
 		list = append(list, &cp)
 	}
-	registryDirty = false
 	registryMu.Unlock()
 
 	sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
@@ -1191,7 +1325,15 @@ func flushRegistry() {
 	}
 	if err := os.Rename(tmp, registryPath); err != nil {
 		log.Printf("rename registry failed: %v", err)
+		return
 	}
+
+	// 仅在写盘成功且期间未有新写入时清除脏标记
+	registryMu.Lock()
+	if registryGen == snapGen {
+		registryDirty = false
+	}
+	registryMu.Unlock()
 }
 
 func recordRepo(owner, repo string) {
@@ -1203,23 +1345,49 @@ func recordRepo(owner, repo string) {
 		s.LastSeen = now
 		s.Count++
 		registryDirty = true
+		registryGen++
 		return
 	}
-	if !publicRegisterEnabled() || len(registry) >= maxRegistrySize {
+	if !publicRegisterEnabled() {
 		return
+	}
+	if len(registry) >= maxRegistrySize {
+		// 淘汰最久未访问（且访问次数较少）的旧记录，防止公开收录被占满
+		var victimKey string
+		var victim *repoStat
+		for k, v := range registry {
+			if victim == nil || v.LastSeen.Before(victim.LastSeen) {
+				victimKey = k
+				victim = v
+			}
+		}
+		if victimKey != "" {
+			delete(registry, victimKey)
+		}
 	}
 	registry[key] = &repoStat{Owner: owner, Repo: repo, FirstSeen: now, LastSeen: now, Count: 1}
 	registryDirty = true
+	registryGen++
+}
+
+func firstHeaderVal(v string) string {
+	if i := strings.IndexByte(v, ','); i >= 0 {
+		v = v[:i]
+	}
+	return strings.TrimSpace(v)
 }
 
 func requestOrigin(r *http.Request) string {
 	scheme := "https"
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto == "http" || proto == "https" {
+	if proto := firstHeaderVal(r.Header.Get("X-Forwarded-Proto")); proto == "http" || proto == "https" {
 		scheme = proto
 	} else if r.TLS == nil && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost")) {
 		scheme = "http"
 	}
-	host := r.Host
+	host := firstHeaderVal(r.Header.Get("X-Forwarded-Host"))
+	if host == "" || strings.ContainsAny(host, " \t\r\n/\\@") {
+		host = r.Host
+	}
 	if host == "" {
 		host = "graph.mindnext.cn"
 	}
@@ -1323,13 +1491,14 @@ func main() {
 		Addr:              addr + ":" + port,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownDone := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
@@ -1344,6 +1513,7 @@ func main() {
 	}()
 
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1353,6 +1523,10 @@ func main() {
 
 	log.Printf("listening on %s:%s", addr, port)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stop()
+		<-shutdownDone
 		log.Fatal(err)
 	}
+	stop()
+	<-shutdownDone
 }

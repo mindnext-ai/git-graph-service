@@ -16,13 +16,19 @@ import (
 
 func resetTestState(t *testing.T) {
 	t.Helper()
+	t.Setenv("GRAPH_FIXTURE", "")
+	t.Setenv("ALLOW_PRIVATE_REPOS", "")
+	t.Setenv("ALLOWED_OWNERS", "")
+
 	cacheMu.Lock()
 	cache = map[string]*cacheEnt{}
+	totalCacheBytes = 0
 	cacheMu.Unlock()
 
 	registryMu.Lock()
 	registry = map[string]*repoStat{}
 	registryDirty = false
+	registryGen = 0
 	registryPath = filepath.Join(t.TempDir(), "repos.json")
 	registryMu.Unlock()
 }
@@ -128,7 +134,6 @@ func TestSubBranchAndSquashPR(t *testing.T) {
 		return c
 	}
 
-	// main: c0 <- c1(squash #5) <- m1(merge PR #6 from feat/a, feat/a merged sub-branch sub1)
 	commits := []ghCommit{
 		mk("m111111", "Merge pull request #6 from org/feat/a", "c111111", "f222222"),
 		mk("f222222", "Merge branch 'sub' into feat/a", "f111111", "s111111"),
@@ -171,20 +176,49 @@ func TestWrappedModeAndOddRowBezier(t *testing.T) {
 		t.Fatalf("expected wrapped mode with >=2 rows, got wrapped=%v rows=%d", L.wrapped, L.rows)
 	}
 
-	// 验证奇数行从右到左连线的控制点方向正确
 	a := &node{x: 1000, y: 300, rowMainY: 300}
 	b := &node{x: 800, y: 446, rowMainY: 300}
 	d := bezier(a, b)
-	// 控制点1应向左 (1000 - 100 = 900)，控制点2应向右 (800 + 100 = 900)
 	if d != "M 1000 300 C 900 300, 900 446, 800 446" {
 		t.Fatalf("unexpected odd-row bezier path: %s", d)
+	}
+}
+
+func TestSanitizeXMLAndLabelWidth(t *testing.T) {
+	c1 := ghCommit{Sha: "2222222222222222222222222222222222222222"}
+	c1.Parents = append(c1.Parents, struct {
+		Sha string `json:"sha"`
+	}{Sha: "1111111111111111111111111111111111111111"})
+	c1.Parents = append(c1.Parents, struct {
+		Sha string `json:"sha"`
+	}{Sha: "3333333333333333333333333333333333333333"})
+	c1.Commit.Message = "Merge pull request #1 from org/feat/extremely-long-branch-name-that-extends-right\x00\x07"
+
+	c2 := ghCommit{Sha: "3333333333333333333333333333333333333333"}
+	c2.Parents = append(c2.Parents, struct {
+		Sha string `json:"sha"`
+	}{Sha: "1111111111111111111111111111111111111111"})
+	c2.Commit.Message = "work\x00\x0b"
+
+	c0 := ghCommit{Sha: "1111111111111111111111111111111111111111"}
+	c0.Commit.Message = "init"
+
+	L := buildLayout([]ghCommit{c1, c2, c0})
+	svg := renderSVG(L, "org", "repo", "light")
+	if strings.ContainsRune(svg, '\x00') || strings.ContainsRune(svg, '\x07') || strings.ContainsRune(svg, '\x0b') {
+		t.Fatalf("SVG contains forbidden XML control characters")
+	}
+	for _, lb := range L.labels {
+		half := (textW(lb.text, 12.5) + 20) / 2
+		if lb.x+half > L.w {
+			t.Fatalf("branch label exceeds SVG width: x=%.1f half=%.1f w=%.1f", lb.x, half, L.w)
+		}
 	}
 }
 
 func TestGraphHandlerValidationAndHealthz(t *testing.T) {
 	resetTestState(t)
 
-	// /healthz
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 	healthHandler(rec, req)
@@ -192,7 +226,6 @@ func TestGraphHandlerValidationAndHealthz(t *testing.T) {
 		t.Fatalf("unexpected /healthz response: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 非法路径 / 参数校验
 	cases := []struct {
 		method string
 		path   string
@@ -213,7 +246,6 @@ func TestGraphHandlerValidationAndHealthz(t *testing.T) {
 		}
 	}
 
-	// ALLOWED_OWNERS 限制
 	t.Setenv("ALLOWED_OWNERS", "mindnext-ai")
 	r := httptest.NewRequest(http.MethodGet, "/graph/other-org/repo.svg", nil)
 	w := httptest.NewRecorder()
@@ -223,19 +255,35 @@ func TestGraphHandlerValidationAndHealthz(t *testing.T) {
 	}
 }
 
-func TestSingleflightETagAndStaleFallback(t *testing.T) {
+func TestSingleflightETagAndFallback(t *testing.T) {
 	resetTestState(t)
 
 	var commitsHits atomic.Int32
 	var failMode atomic.Bool
 	var return304 atomic.Bool
+	var missingMode atomic.Bool
+	var gateActive atomic.Bool
+	gateReached := make(chan struct{}, 1)
+	gateRelease := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/repos/org/demo":
+			if missingMode.Load() {
+				http.NotFound(w, r)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"default_branch":"main"}`))
+			w.Header().Set("ETag", `"m1"`)
+			_, _ = w.Write([]byte(`{"default_branch":"main","private":false}`))
 		case r.URL.Path == "/repos/org/demo/commits":
+			if gateActive.Load() {
+				select {
+				case gateReached <- struct{}{}:
+				default:
+				}
+				<-gateRelease
+			}
 			if failMode.Load() {
 				http.Error(w, "rate limited", http.StatusForbidden)
 				return
@@ -260,28 +308,45 @@ func TestSingleflightETagAndStaleFallback(t *testing.T) {
 	ghBaseURL = srv.URL
 	defer func() { ghBaseURL = origBase }()
 
-	// 1. 并发 10 个请求只应触发 1 次上游 commits 拉取
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r := httptest.NewRequest(http.MethodGet, "/graph/org/demo.svg", nil)
+	// 1. 严格并发屏障：10 个混合 light/dark 请求并发阻塞，合并为 1 次上游拉取，且各自返回正确主题
+	gateActive.Store(true)
+	const nWorkers = 10
+	var startWG, doneWG sync.WaitGroup
+	startWG.Add(nWorkers)
+	for i := 0; i < nWorkers; i++ {
+		doneWG.Add(1)
+		theme := "light"
+		wantColor := "#FBFAF6"
+		if i%2 == 1 {
+			theme = "dark"
+			wantColor = "#0F172A"
+		}
+		go func(th, want string) {
+			defer doneWG.Done()
+			startWG.Done()
+			r := httptest.NewRequest(http.MethodGet, "/graph/org/demo.svg?theme="+th, nil)
 			w := httptest.NewRecorder()
 			graphHandler(w, r)
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "<svg ") {
-				t.Errorf("unexpected response: %d", w.Code)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+				t.Errorf("theme=%s expected %s, got code=%d", th, want, w.Code)
 			}
-		}()
+		}(theme, wantColor)
 	}
-	wg.Wait()
+	startWG.Wait()
+	<-gateReached
+	time.Sleep(30 * time.Millisecond)
+	gateActive.Store(false)
+	close(gateRelease)
+	doneWG.Wait()
+
 	if got := commitsHits.Load(); got != 1 {
 		t.Fatalf("expected 1 upstream commits fetch via singleflight, got %d", got)
 	}
 
-	// 2. 使缓存过期，验证 ETag 304 续期
+	// 2. 使缓存过期，验证 ETag 304 真正续期了 fetchedAt
+	oldTime := time.Now().Add(-cacheTTL - time.Minute)
 	cacheMu.Lock()
-	cache["org/demo"].fetchedAt = time.Now().Add(-cacheTTL - time.Minute)
+	cache["org/demo"].fetchedAt = oldTime
 	cacheMu.Unlock()
 	return304.Store(true)
 
@@ -291,11 +356,17 @@ func TestSingleflightETagAndStaleFallback(t *testing.T) {
 	if w304.Code != http.StatusOK || !strings.Contains(w304.Body.String(), "#0F172A") {
 		t.Fatalf("expected 200 dark SVG on ETag 304 renewal, got %d", w304.Code)
 	}
+	cacheMu.Lock()
+	renewedAt := cache["org/demo"].fetchedAt
+	cacheMu.Unlock()
+	if !renewedAt.After(oldTime) {
+		t.Fatalf("expected fetchedAt to advance on 304 renewal")
+	}
 	if got := commitsHits.Load(); got != 1 {
 		t.Fatalf("expected no extra full commit fetch on 304, got %d", got)
 	}
 
-	// 3. 使缓存再次过期且上游 403 限流，应回退旧缓存
+	// 3. 瞬时 403 限流时回退旧缓存
 	return304.Store(false)
 	failMode.Store(true)
 	cacheMu.Lock()
@@ -309,12 +380,85 @@ func TestSingleflightETagAndStaleFallback(t *testing.T) {
 		t.Fatalf("expected stale fallback 200, got %d", wStale.Code)
 	}
 
-	// 4. 不存在的仓库返回 404
+	// 4. 仓库被删除返回 404 时，不应再返回旧缓存，应直接返回 404 并清理缓存
+	failMode.Store(false)
+	missingMode.Store(true)
+	cacheMu.Lock()
+	cache["org/demo"].fetchedAt = time.Now().Add(-cacheTTL - time.Minute)
+	cacheMu.Unlock()
+
+	rDeleted := httptest.NewRequest(http.MethodGet, "/graph/org/demo.svg", nil)
+	wDeleted := httptest.NewRecorder()
+	graphHandler(wDeleted, rDeleted)
+	if wDeleted.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted repo even with stale cache, got %d", wDeleted.Code)
+	}
+
+	// 5. 未知仓库返回 404
 	r404 := httptest.NewRequest(http.MethodGet, "/graph/org/missing.svg", nil)
 	w404 := httptest.NewRecorder()
 	graphHandler(w404, r404)
 	if w404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing repo, got %d", w404.Code)
+	}
+}
+
+func TestPrivateRepoAndBranchRename(t *testing.T) {
+	resetTestState(t)
+
+	branch := "main"
+	isPrivate := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/org/priv":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"default_branch":%q,"private":%v}`, branch, isPrivate)
+		case "/repos/org/priv/commits":
+			sha := "1111111222222333333444444555555666666777"
+			msg := "main-commit"
+			if r.URL.Query().Get("sha") == "trunk" {
+				sha = "9999999888888777777666666555555444444333"
+				msg = "trunk-commit"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[{"sha":%q,"parents":[],"commit":{"message":%q,"author":{"date":"2026-12-13T00:00:00Z"}}}]`, sha, msg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origBase := ghBaseURL
+	ghBaseURL = srv.URL
+	defer func() { ghBaseURL = origBase }()
+
+	// 默认拒绝私有仓库
+	rPriv := httptest.NewRequest(http.MethodGet, "/graph/org/priv.svg", nil)
+	wPriv := httptest.NewRecorder()
+	graphHandler(wPriv, rPriv)
+	if wPriv.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for private repo by default, got %d", wPriv.Code)
+	}
+
+	// 开启 ALLOW_PRIVATE_REPOS=true 后放行，并检测默认分支从 main 改为 trunk
+	t.Setenv("ALLOW_PRIVATE_REPOS", "true")
+	r1 := httptest.NewRequest(http.MethodGet, "/graph/org/priv.svg", nil)
+	w1 := httptest.NewRecorder()
+	graphHandler(w1, r1)
+	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), "main-commit") {
+		t.Fatalf("expected main-commit on first fetch, got %d", w1.Code)
+	}
+
+	branch = "trunk"
+	cacheMu.Lock()
+	cache["org/priv"].fetchedAt = time.Now().Add(-cacheTTL - time.Minute)
+	cacheMu.Unlock()
+
+	r2 := httptest.NewRequest(http.MethodGet, "/graph/org/priv.svg", nil)
+	w2 := httptest.NewRecorder()
+	graphHandler(w2, r2)
+	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), "trunk-commit") {
+		t.Fatalf("expected trunk-commit after default branch change, got %d", w2.Code)
 	}
 }
 
@@ -326,15 +470,65 @@ func TestCacheEviction(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < maxCacheEntries; i++ {
 		k := fmt.Sprintf("org/repo-%d", i)
-		cache[k] = &cacheEnt{
+		putCacheEntryLocked(k, &cacheEnt{
 			lastAccess: now.Add(time.Duration(i) * time.Second),
-		}
+			sizeBytes:  100,
+		})
 	}
-	evictOldestCacheLocked()
-	if len(cache) != maxCacheEntries-1 {
-		t.Fatalf("expected %d entries after eviction, got %d", maxCacheEntries-1, len(cache))
+	putCacheEntryLocked("org/repo-new", &cacheEnt{
+		lastAccess: now.Add(time.Hour),
+		sizeBytes:  100,
+	})
+	if len(cache) != maxCacheEntries {
+		t.Fatalf("expected %d entries after bounded insert, got %d", maxCacheEntries, len(cache))
 	}
 	if _, exists := cache["org/repo-0"]; exists {
 		t.Fatalf("expected oldest entry org/repo-0 to be evicted")
+	}
+}
+
+func TestRegistryResilienceAndRequestOrigin(t *testing.T) {
+	resetTestState(t)
+
+	// null 元素与大小写变体合并
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	raw := fmt.Sprintf(`[null,{"owner":"Org","repo":"Demo","first_seen":%q,"last_seen":%q,"count":3},{"owner":"org","repo":"demo","first_seen":%q,"last_seen":%q,"count":4}]`,
+		t2.Format(time.RFC3339), t2.Format(time.RFC3339),
+		t1.Format(time.RFC3339), t1.Format(time.RFC3339))
+	if err := os.WriteFile(registryPath, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write fixture registry: %v", err)
+	}
+	loadRegistry()
+
+	registryMu.Lock()
+	got := registry["org/demo"]
+	registryMu.Unlock()
+	if got == nil || got.Count != 7 || !got.FirstSeen.Equal(t1) || !got.LastSeen.Equal(t2) {
+		t.Fatalf("unexpected merged registry entry: %+v", got)
+	}
+
+	// flushRegistry 失败时不丢失 dirty 标记
+	registryMu.Lock()
+	badDir := t.TempDir()
+	registryPath = badDir // 目标是目录，WriteFile(".tmp") 或 Rename 必失败
+	registryDirty = true
+	registryGen++
+	registryMu.Unlock()
+
+	flushRegistry()
+	registryMu.Lock()
+	stillDirty := registryDirty
+	registryMu.Unlock()
+	if !stillDirty {
+		t.Fatalf("expected registryDirty to remain true when flush fails")
+	}
+
+	// requestOrigin 优先使用 X-Forwarded-Host 与 X-Forwarded-Proto
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090/", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "graph.mindnext.cn, internal")
+	if origin := requestOrigin(req); origin != "https://graph.mindnext.cn" {
+		t.Fatalf("unexpected origin: %s", origin)
 	}
 }
