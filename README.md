@@ -60,7 +60,8 @@ README 里嵌一行图片地址，每次有人打开仓库主页，图都会按�
 ## 接口
 
 - `GET /` → 已接入仓库展厅页（HTML）
-- `GET /graph/{owner}/{repo}.svg` → SVG 图片
+- `GET /graph/{owner}/{repo}.svg` → SVG 图片（支持 `?theme=dark` 切换深色主题）
+- `GET /healthz` → 服务健康检查与缓存统计（JSON）
 - README 嵌入：`![分支与合并全景](https://你的域名/graph/{owner}/{repo}.svg)`
 
 ## 运行
@@ -71,7 +72,9 @@ GITHUB_TOKEN=<细粒度只读 PAT> PORT=8090 ./ggs
 ```
 
 - 公开仓库可不给 token（速率上限低）；私有仓库必须给，权限只需目标仓库 Contents/Commits 只读。
+- 可选环境变量：`ALLOWED_OWNERS`（逗号分隔的 owner 白名单）、`GRAPH_REGISTRY`（`repos.json` 持久化路径）、`GRAPH_PUBLIC_REGISTER=false`（关闭自动收录未登记仓库）。
 - 本地测试：`GRAPH_FIXTURE=fixture_commits.json ./ggs` 用仓库真实拓扑的样例数据渲染，不联网。
+- 单元测试：`go test -v ./...`
 
 ## 部署（systemd 示例）
 
