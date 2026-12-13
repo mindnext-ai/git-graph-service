@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -334,7 +335,14 @@ func TestSingleflightETagAndFallback(t *testing.T) {
 	}
 	startWG.Wait()
 	<-gateReached
-	time.Sleep(30 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for fetchSF.Waiters("org/demo") < nWorkers-1 && time.Now().Before(deadline) {
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	if got := fetchSF.Waiters("org/demo"); got != nWorkers-1 {
+		t.Fatalf("expected %d concurrent waiters in singleflight, got %d", nWorkers-1, got)
+	}
 	gateActive.Store(false)
 	close(gateRelease)
 	doneWG.Wait()
@@ -440,13 +448,28 @@ func TestPrivateRepoAndBranchRename(t *testing.T) {
 		t.Fatalf("expected 403 for private repo by default, got %d", wPriv.Code)
 	}
 
-	// 开启 ALLOW_PRIVATE_REPOS=true 后放行，并检测默认分支从 main 改为 trunk
+	// 仅开启 ALLOW_PRIVATE_REPOS=true 但未配置 ALLOWED_OWNERS 时仍拒绝私有仓库
 	t.Setenv("ALLOW_PRIVATE_REPOS", "true")
+	rNoOwner := httptest.NewRequest(http.MethodGet, "/graph/org/priv.svg", nil)
+	wNoOwner := httptest.NewRecorder()
+	graphHandler(wNoOwner, rNoOwner)
+	if wNoOwner.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when ALLOWED_OWNERS is unset for private repo, got %d", wNoOwner.Code)
+	}
+
+	// 同时配置 ALLOWED_OWNERS 后放行，且不录入公开首页展厅；同时检测默认分支从 main 改为 trunk
+	t.Setenv("ALLOWED_OWNERS", "org")
 	r1 := httptest.NewRequest(http.MethodGet, "/graph/org/priv.svg", nil)
 	w1 := httptest.NewRecorder()
 	graphHandler(w1, r1)
 	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), "main-commit") {
 		t.Fatalf("expected main-commit on first fetch, got %d", w1.Code)
+	}
+	registryMu.Lock()
+	_, leakedToRegistry := registry["org/priv"]
+	registryMu.Unlock()
+	if leakedToRegistry {
+		t.Fatalf("private repository should not be registered on public homepage")
 	}
 
 	branch = "trunk"
@@ -484,6 +507,18 @@ func TestCacheEviction(t *testing.T) {
 	}
 	if _, exists := cache["org/repo-0"]; exists {
 		t.Fatalf("expected oldest entry org/repo-0 to be evicted")
+	}
+
+	// 超过 maxCacheBytes 的单条记录不得破坏总预算上限
+	putCacheEntryLocked("org/oversize", &cacheEnt{
+		lastAccess: now.Add(2 * time.Hour),
+		sizeBytes:  maxCacheBytes + 1,
+	})
+	if _, exists := cache["org/oversize"]; exists {
+		t.Fatalf("expected oversized cache entry to be rejected")
+	}
+	if totalCacheBytes > maxCacheBytes {
+		t.Fatalf("totalCacheBytes %d exceeded maxCacheBytes %d", totalCacheBytes, maxCacheBytes)
 	}
 }
 

@@ -146,7 +146,7 @@ func ghGet(ctx context.Context, reqURL, ifNoneMatch string, out interface{}) (et
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		return "", fmt.Errorf("github %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024*1024)).Decode(out); err != nil {
 		return "", err
 	}
 	return resp.Header.Get("ETag"), nil
@@ -155,12 +155,21 @@ func ghGet(ctx context.Context, reqURL, ifNoneMatch string, out interface{}) (et
 type fetchResult struct {
 	commits       []ghCommit
 	defaultBranch string
+	isPrivate     bool
 	metaETag      string
 	commitsETag   string
 	notModified   bool
 }
 
-func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cachedMetaETag, cachedCommitsETag string) (*fetchResult, error) {
+func privateRepoAllowed(owner string) bool {
+	if !allowPrivateRepos() {
+		return false
+	}
+	owners := allowedOwnersSet()
+	return owners != nil && owners[strings.ToLower(owner)]
+}
+
+func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch string, cachedPrivate bool, cachedMetaETag, cachedCommitsETag string) (*fetchResult, error) {
 	if fx := os.Getenv("GRAPH_FIXTURE"); fx != "" {
 		data, err := os.ReadFile(fx)
 		if err != nil {
@@ -178,13 +187,15 @@ func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cac
 
 	// 每次刷新用条件请求检查仓库元数据：可零配额感知默认分支改名或私有化变更
 	branch := cachedBranch
+	isPrivate := cachedPrivate
 	metaETag := cachedMetaETag
 	var meta ghRepo
 	metaURL := fmt.Sprintf("%s/repos/%s/%s", ghBaseURL, escOwner, escRepo)
 	newMetaETag, metaErr := ghGet(ctx, metaURL, cachedMetaETag, &meta)
 	switch {
 	case metaErr == nil:
-		if meta.Private && !allowPrivateRepos() {
+		isPrivate = meta.Private
+		if isPrivate && !privateRepoAllowed(owner) {
 			return nil, errPrivateRepo
 		}
 		metaETag = newMetaETag
@@ -198,7 +209,10 @@ func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cac
 			branch = newBranch
 		}
 	case errors.Is(metaErr, errNotModified) && branch != "":
-		// 元数据未变，沿用 cachedBranch 与 metaETag
+		if isPrivate && !privateRepoAllowed(owner) {
+			return nil, errPrivateRepo
+		}
+		// 元数据未变，沿用 cachedBranch、isPrivate 与 metaETag
 	default:
 		return nil, metaErr
 	}
@@ -218,12 +232,17 @@ func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cac
 			if errors.Is(err, errNotModified) && page == 1 {
 				return &fetchResult{
 					defaultBranch: branch,
+					isPrivate:     isPrivate,
 					metaETag:      metaETag,
 					commitsETag:   cachedCommitsETag,
 					notModified:   true,
 				}, nil
 			}
 			return nil, err
+		}
+		for i := range batch {
+			// 仅保留首行截断内容用于排版与悬浮提示，防止超大提交说明耗尽内存
+			batch[i].Commit.Message = truncRunes(firstLine(batch[i].Commit.Message), 200)
 		}
 		if page == 1 {
 			page1ETag = etag
@@ -236,6 +255,7 @@ func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cac
 	return &fetchResult{
 		commits:       all,
 		defaultBranch: branch,
+		isPrivate:     isPrivate,
 		metaETag:      metaETag,
 		commitsETag:   page1ETag,
 	}, nil
@@ -244,14 +264,24 @@ func fetchCommitsConditional(ctx context.Context, owner, repo, cachedBranch, cac
 // ---------- Singleflight（并发请求合并，防缓存击穿） ----------
 
 type sfCall struct {
-	wg  sync.WaitGroup
-	val interface{}
-	err error
+	wg      sync.WaitGroup
+	waiters int
+	val     interface{}
+	err     error
 }
 
 type sfGroup struct {
 	mu sync.Mutex
 	m  map[string]*sfCall
+}
+
+func (g *sfGroup) Waiters(key string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if c, ok := g.m[key]; ok {
+		return c.waiters
+	}
+	return 0
 }
 
 func (g *sfGroup) Do(key string, fn func() (interface{}, error)) (interface{}, error) {
@@ -260,6 +290,7 @@ func (g *sfGroup) Do(key string, fn func() (interface{}, error)) (interface{}, e
 		g.m = make(map[string]*sfCall)
 	}
 	if c, ok := g.m[key]; ok {
+		c.waiters++
 		g.mu.Unlock()
 		c.wg.Wait()
 		return c.val, c.err
@@ -944,6 +975,7 @@ func renderSVG(L *layout, owner, repo, theme string) string {
 type cacheEnt struct {
 	commits       []ghCommit
 	defaultBranch string
+	isPrivate     bool
 	metaETag      string
 	commitsETag   string
 	fetchedAt     time.Time
@@ -978,10 +1010,34 @@ func deleteCacheKeyLocked(key string) {
 	}
 }
 
+func evictOldestExceptLocked(keepKey string) bool {
+	var oldestKey string
+	var oldestAt time.Time
+	for k, v := range cache {
+		if k == keepKey {
+			continue
+		}
+		if oldestKey == "" || v.lastAccess.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = v.lastAccess
+		}
+	}
+	if oldestKey == "" {
+		return false
+	}
+	deleteCacheKeyLocked(oldestKey)
+	return true
+}
+
 func putCacheEntryLocked(key string, ent *cacheEnt) {
 	deleteCacheKeyLocked(key)
+	if ent.sizeBytes > maxCacheBytes {
+		return
+	}
 	for len(cache) >= maxCacheEntries || (len(cache) > 0 && totalCacheBytes+ent.sizeBytes > maxCacheBytes) {
-		evictOldestCacheLocked()
+		if !evictOldestExceptLocked("") {
+			break
+		}
 	}
 	cache[key] = ent
 	totalCacheBytes += ent.sizeBytes
@@ -992,32 +1048,27 @@ func getOrRenderSVG(ent *cacheEnt, owner, repo, theme string) string {
 		return svg
 	}
 	svg := renderSVG(buildLayout(ent.commits), owner, repo, theme)
+	key := strings.ToLower(owner + "/" + repo)
+	cur, inCache := cache[key]
+	if !inCache || cur != ent {
+		return svg
+	}
+	if ent.sizeBytes+len(svg) > maxCacheBytes {
+		deleteCacheKeyLocked(key)
+		return svg
+	}
+	for totalCacheBytes+len(svg) > maxCacheBytes {
+		if !evictOldestExceptLocked(key) {
+			break
+		}
+	}
 	if ent.svgs == nil {
 		ent.svgs = make(map[string]string, 2)
 	}
 	ent.svgs[theme] = svg
 	ent.sizeBytes += len(svg)
-	if cur, ok := cache[strings.ToLower(owner+"/"+repo)]; ok && cur == ent {
-		totalCacheBytes += len(svg)
-	}
+	totalCacheBytes += len(svg)
 	return svg
-}
-
-func evictOldestCacheLocked() {
-	if len(cache) == 0 {
-		return
-	}
-	var oldestKey string
-	var oldestAt time.Time
-	for k, v := range cache {
-		if oldestKey == "" || v.lastAccess.Before(oldestAt) {
-			oldestKey = k
-			oldestAt = v.lastAccess
-		}
-	}
-	if oldestKey != "" {
-		deleteCacheKeyLocked(oldestKey)
-	}
 }
 
 func graphHandler(w http.ResponseWriter, r *http.Request) {
@@ -1051,15 +1102,26 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	cacheMu.Lock()
 	ent, hasStale := cache[key]
 	var staleBranch, staleMetaETag, staleCommitsETag string
+	var stalePrivate bool
 	if hasStale {
 		staleBranch = ent.defaultBranch
+		stalePrivate = ent.isPrivate
 		staleMetaETag = ent.metaETag
 		staleCommitsETag = ent.commitsETag
 		if time.Since(ent.fetchedAt) < cacheTTL {
+			if ent.isPrivate && !privateRepoAllowed(owner) {
+				deleteCacheKeyLocked(key)
+				cacheMu.Unlock()
+				http.Error(w, "private repository access denied", http.StatusForbidden)
+				return
+			}
 			ent.lastAccess = time.Now()
+			isPriv := ent.isPrivate
 			svg := getOrRenderSVG(ent, owner, repo, theme)
 			cacheMu.Unlock()
-			recordRepo(owner, repo)
+			if !isPriv {
+				recordRepo(owner, repo)
+			}
 			serveSVG(w, r, svg)
 			return
 		}
@@ -1079,7 +1141,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 		fetchCtx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 		defer cancel()
 
-		res, fetchErr := fetchCommitsConditional(fetchCtx, owner, repo, staleBranch, staleMetaETag, staleCommitsETag)
+		res, fetchErr := fetchCommitsConditional(fetchCtx, owner, repo, staleBranch, stalePrivate, staleMetaETag, staleCommitsETag)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
@@ -1089,6 +1151,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 			cacheMu.Lock()
 			if cur, ok := cache[key]; ok {
 				cur.defaultBranch = res.defaultBranch
+				cur.isPrivate = res.isPrivate
 				cur.metaETag = res.metaETag
 				cur.fetchedAt = now
 				cur.lastAccess = now
@@ -1097,7 +1160,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			cacheMu.Unlock()
 			// 若在途期间旧缓存被淘汰导致 304 无数据可复用，去掉 ETag 重新完整拉取一次
-			res, fetchErr = fetchCommitsConditional(fetchCtx, owner, repo, "", "", "")
+			res, fetchErr = fetchCommitsConditional(fetchCtx, owner, repo, "", false, "", "")
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
@@ -1106,6 +1169,7 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 		newEnt := &cacheEnt{
 			commits:       res.commits,
 			defaultBranch: res.defaultBranch,
+			isPrivate:     res.isPrivate,
 			metaETag:      res.metaETag,
 			commitsETag:   res.commitsETag,
 			fetchedAt:     now,
@@ -1140,10 +1204,19 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 		// 仅在瞬时故障（如 GitHub 限流或网络抖动）时回退到过期缓存，保证 README 不出现坏图
 		cacheMu.Lock()
 		if stale, ok := cache[key]; ok {
+			if stale.isPrivate && !privateRepoAllowed(owner) {
+				deleteCacheKeyLocked(key)
+				cacheMu.Unlock()
+				http.Error(w, "private repository access denied", http.StatusForbidden)
+				return
+			}
 			stale.lastAccess = time.Now()
+			isPriv := stale.isPrivate
 			svg := getOrRenderSVG(stale, owner, repo, theme)
 			cacheMu.Unlock()
-			recordRepo(owner, repo)
+			if !isPriv {
+				recordRepo(owner, repo)
+			}
 			serveSVG(w, r, svg)
 			return
 		}
@@ -1155,10 +1228,13 @@ func graphHandler(w http.ResponseWriter, r *http.Request) {
 	fetchedEnt := val.(*cacheEnt)
 	cacheMu.Lock()
 	fetchedEnt.lastAccess = time.Now()
+	isPriv := fetchedEnt.isPrivate
 	svg := getOrRenderSVG(fetchedEnt, owner, repo, theme)
 	cacheMu.Unlock()
 
-	recordRepo(owner, repo)
+	if !isPriv {
+		recordRepo(owner, repo)
+	}
 	serveSVG(w, r, svg)
 }
 
