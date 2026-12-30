@@ -96,5 +96,3 @@ WantedBy=multi-user.target
 ## License
 
 MIT
-
-本仓库仅供学习研究，未经作者许可不得复制、商用或用于参赛。
